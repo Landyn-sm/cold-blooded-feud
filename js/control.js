@@ -8,6 +8,7 @@
   const app = $('app');
   let state, history = [], displayWin = null, timerInt = null, adjVal = [5, 5], volume = 0.9;
   let moreOpen = false, autoTimer = null, restTimer = null;
+  let popOff = null;   // round number whose buzz-in popup was closed with Esc
 
   try {
     const saved = JSON.parse(localStorage.getItem(KEY));
@@ -33,6 +34,7 @@
     if (a.t === 'revealRest') return revealRest();
     snapshot();
     clearTimeout(autoTimer);
+    if (a.t === 'screen' && a.v !== 'fm') stopTimer();
     const out = Engine.act(state, DATA, a);
     playSounds(out.sounds);
     if (a.t === 'screen') {
@@ -40,7 +42,7 @@
       else SFX.music(a.v === 'title' || a.v === 'teams' || a.v === 'outro' || a.v === 'break');
     }
     if (a.t === 'gotoRound') {
-      SFX.music(false);
+      SFX.music(false); popOff = null;
       // The round card shows itself, then the board comes up on its own.
       autoTimer = setTimeout(() => { if (state.screen === 'roundcard') act({ t: 'screen', v: 'board' }); }, 3200);
     }
@@ -60,7 +62,9 @@
   function undo() {
     if (!history.length) return;
     clearTimeout(autoTimer); clearTimeout(restTimer);
+    const liveTime = state.fm.timeLeft;
     state = JSON.parse(history.pop());
+    if (timerInt) state.fm.timeLeft = liveTime;   // undo never rewinds a running clock
     save(); send(); render();
   }
 
@@ -69,6 +73,7 @@
     stopTimer();
     state.fm.timeLeft = sec; save(); send(); tickUI();
     timerInt = setInterval(() => {
+      if (state.fm.timeLeft == null) { stopTimer(); return; }   // clock was cleared (next player, reset)
       state.fm.timeLeft--;
       if (state.fm.timeLeft <= 0) { state.fm.timeLeft = 0; stopTimer(); SFX.play('timeUp'); }
       else SFX.play('tick');
@@ -104,8 +109,8 @@
       }
     }
     if (state.phase === 'faceoff') return r.answers.length === 1
-      ? 'SUDDEN DEATH. Click who buzzed. If they say the answer, click it, then give that team the pot.'
-      : 'FACE-OFF. Click who buzzed. Click the answer they give, or WRONG. Then pick which team plays.';
+      ? 'SUDDEN DEATH. Press &#8592; or &#8594; for who buzzed. If they say the answer, click it, then give that team the pot.'
+      : 'FACE-OFF. Press &#8592; or &#8594; for who buzzed. Click the answer they give, or WRONG. Then pick which team plays.';
     if (state.phase === 'play') return esc(T[c].name) + ' is playing. Click each answer they get, or WRONG. Strikes: ' + state.strikes + ' of 3.';
     if (state.phase === 'steal') return esc(T[1 - c].name) + ' gets ONE guess to steal. Click their answer if it is up there, otherwise WRONG.';
     return 'Round over. ' + esc(T[state.awardedTo].name) + ' won ' + state.pot + ' points. Press NEXT.';
@@ -142,7 +147,7 @@
     });
     h += '</div><p class="muted">Click an answer to flip it. Click it again to flip it back.</p><div class="actions">';
     if (ph === 'faceoff') {
-      h += '<div><h3>1. Who buzzed first?</h3><div class="bar">' + T.map((t, i) => tbtn(i, esc(t.name), 'buzz', state.buzzed === i ? 'on' : '')).join('') + '</div></div>' +
+      h += '<div><h3>1. Who buzzed first?</h3><div class="bar">' + T.map((t, i) => tbtn(i, (i ? '' : '<kbd>&#8592;</kbd> ') + esc(t.name) + (i ? ' <kbd>&#8594;</kbd>' : ''), 'buzz', state.buzzed === i ? 'on' : '')).join('') + '</div></div>' +
         '<div><h3>2. Wrong answer?</h3>' + btn('WRONG', 'strike', '', 'red big') + '</div>';
       h += r.answers.length === 1
         ? '<div><h3>3. Who got it?</h3><div class="bar">' + T.map((t, i) => tbtn(i, 'Pot to ' + esc(t.name), 'award', 'big')).join('') + '</div></div>'
@@ -152,6 +157,25 @@
         '<div class="strikes">' + [0, 1, 2].map(i => '<span class="' + (i < state.strikes ? 'hit' : '') + '">X</span>').join('') + '</div>';
     }
     return h + '</div></div>';
+  }
+
+  // Face-off buzz-in: a big two-sided popup so the laptop can log who buzzed with one key.
+  function buzzPopShowing() {
+    return state.screen === 'board' && state.phase === 'faceoff' && state.buzzed == null && popOff !== state.roundIdx;
+  }
+  function buzzPop() {
+    if (!buzzPopShowing()) return '';
+    const r = DATA.rounds[state.roundIdx];
+    const fo = state.teams.map(t => { const p = t.players[state.roundIdx % t.players.length] || ''; return /^Player \d+$/.test(p) ? '' : p; });
+    return '<div class="pop"><div class="popbox">' +
+      '<h3>' + esc(r.label) + (r.answers.length === 1 ? ': sudden death' : ': face-off') + '</h3>' +
+      '<div class="q">' + esc(r.question) + '</div>' +
+      '<div class="popq">Who buzzed first?</div><div class="popcols">' +
+      state.teams.map((t, i) => '<button tabindex="-1" data-c="buzz" data-team="' + i + '" class="popside team' + i + '">' +
+        '<kbd>' + (i ? '&#8594;' : '&#8592;') + '</kbd><span>' + esc(t.name) + '</span>' +
+        (fo[i] ? '<span class="pp">' + esc(fo[i]) + '</span>' : '') + '</button>').join('') +
+      '</div><p class="muted">Press <kbd>&#8592;</kbd> or <kbd>&#8594;</kbd>, or click a side. Pick the wrong one? Just press the other arrow. ' +
+      '<kbd>Esc</kbd> closes this box.</p></div></div>';
   }
 
   function fmPanel() {
@@ -211,7 +235,7 @@
       btn(state.fm.hideP1 ? 'Player 1 answers are hidden' : 'Hide player 1 answers', 'fmHide', '', state.fm.hideP1 ? 'on' : '') +
       btn('Back to player 1', 'fmStage0') + btn('Clear all answers', 'fmReset', '', 'red') + '</div>' +
       '<h3>Start over</h3><div class="bar">' + btn('New game', 'newGame', '', 'red') + '</div>' +
-      '<p class="muted">Keys: <kbd>Enter</kbd> = NEXT. On the board: <kbd>1</kbd> to <kbd>8</kbd> flip an answer, <kbd>X</kbd> wrong. <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.<br>' +
+      '<p class="muted">Keys: <kbd>Enter</kbd> = NEXT. On the board: <kbd>&#8592;</kbd> / <kbd>&#8594;</kbd> who buzzed in the face-off, <kbd>1</kbd> to <kbd>8</kbd> flip an answer, <kbd>X</kbd> wrong. <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.<br>' +
       'Setup: press GO LIVE, drag the new window onto the projector, press <kbd>F</kbd> in it for full screen. Sound plays from this computer.</p></details>';
   }
 
@@ -220,7 +244,7 @@
     let pos = null; try { pos = el.selectionStart; } catch (e) {}
     const y = window.scrollY;
     app.innerHTML = header() + scores() +
-      (state.screen === 'board' ? boardPanel() : state.screen === 'fm' ? fmPanel() : simplePanel()) + more();
+      (state.screen === 'board' ? boardPanel() : state.screen === 'fm' ? fmPanel() : simplePanel()) + more() + buzzPop();
     if (id) {
       const n = $(id);
       if (n) { n.focus(); if (pos != null) { try { n.setSelectionRange(pos, pos); } catch (e) {} } }
@@ -298,6 +322,10 @@
     SFX.init();
     if (e.key === 'Enter') { e.preventDefault(); doNext(); return; }
     if (state.screen !== 'board') return;
+    if (state.phase === 'faceoff' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault(); act({ t: 'buzz', team: e.key === 'ArrowLeft' ? 0 : 1 }); return;
+    }
+    if (e.key === 'Escape' && buzzPopShowing()) { popOff = state.roundIdx; render(); return; }
     if (e.key >= '1' && e.key <= '8') {
       const i = +e.key - 1;
       if (i < DATA.rounds[state.roundIdx].answers.length) act({ t: 'reveal', i });

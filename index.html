@@ -56,6 +56,16 @@ input, select { font: inherit; background: #fff; color: #1a1512; border: 2px sol
 .dim { opacity: .45; }
 .muted { color: #6b5d4c; font-size: 13px; margin: 8px 0 0; }
 summary { cursor: pointer; font-weight: 800; }
+.pop { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(26,21,18,.55); }
+.popbox { width: min(920px, 100%); text-align: center; background: #FFF4D6; border: 3px solid #1a1512; border-radius: 16px; padding: 20px 24px; box-shadow: 8px 10px 0 #1a1512; }
+.popbox h3 { margin-top: 0; }
+.popq { font-size: 15px; font-weight: 900; letter-spacing: 1px; text-transform: uppercase; margin: 4px 0 12px; }
+.popcols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+button.popside { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 30px 16px; font-size: 32px; font-weight: 900; }
+button.popside.team0 { background: #FFC216; }
+button.popside.team1 { background: #733C80; color: #fff; }
+.popside kbd { font-size: 30px; padding: 2px 16px; border-radius: 8px; }
+.popside .pp { font-size: 20px; font-weight: 700; }
 kbd { background: #1a1512; color: #fff; border-radius: 4px; padding: 0 5px; font-size: 12px; }
 </style>
 </head>
