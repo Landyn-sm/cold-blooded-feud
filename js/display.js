@@ -6,10 +6,83 @@
   const bc = 'BroadcastChannel' in window ? new BroadcastChannel('cbf') : null;
   let prev = null, dyeKey = null, rulesKey = null, lastId = null, boardKey = null, xTimer = null, bTimer = null, lastScreen = null;
 
-  function fit() {
-    const s = Math.min(innerWidth / 1920, innerHeight / 1080);
-    $('stage').style.transform = 'translate(-50%,-50%) scale(' + s + ')';
+  /* Screen fit. Normally the 1920x1080 game is centred with black bars.
+     Corner pin (press K): drag the 4 corners onto the real screen's corners so an
+     off-centre projector still lands square. Saved in this browser. */
+  const WKEY = 'cbf_warp';
+  let warp = null, warpEdit = false, warpSel = 0, handles = [];
+  try { warp = JSON.parse(localStorage.getItem(WKEY)); } catch (e) {}
+  const W = 1920, H = 1080;
+
+  function adj(m) { return [m[4]*m[8]-m[5]*m[7], m[2]*m[7]-m[1]*m[8], m[1]*m[5]-m[2]*m[4], m[5]*m[6]-m[3]*m[8], m[0]*m[8]-m[2]*m[6], m[2]*m[3]-m[0]*m[5], m[3]*m[7]-m[4]*m[6], m[1]*m[6]-m[0]*m[7], m[0]*m[4]-m[1]*m[3]]; }
+  function mm(a, b) { const c = []; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let k = 0; k < 3; k++) s += a[3*i+k] * b[3*k+j]; c[3*i+j] = s; } return c; }
+  function mv(m, v) { return [m[0]*v[0]+m[1]*v[1]+m[2]*v[2], m[3]*v[0]+m[4]*v[1]+m[5]*v[2], m[6]*v[0]+m[7]*v[1]+m[8]*v[2]]; }
+  function basis(p) { const m = [p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], 1, 1, 1]; const v = mv(adj(m), [p[3][0], p[3][1], 1]); return mm(m, [v[0], 0, 0, 0, v[1], 0, 0, 0, v[2]]); }
+
+  // Corners in order: top-left, top-right, bottom-left, bottom-right, as fractions of the window.
+  function defaultWarp() {
+    const s = Math.min(innerWidth / W, innerHeight / H), w = W * s / innerWidth, h = H * s / innerHeight, x = (1 - w) / 2, y = (1 - h) / 2;
+    return [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
   }
+
+  function fit() {
+    const st = $('stage').style;
+    if (!warp) {
+      st.left = st.top = st.transformOrigin = '';
+      const s = Math.min(innerWidth / W, innerHeight / H);
+      st.transform = 'translate(-50%,-50%) scale(' + s + ')';
+    } else {
+      const dst = warp.map(p => [p[0] * innerWidth, p[1] * innerHeight]);
+      const t = mm(basis(dst), adj(basis([[0, 0], [W, 0], [0, H], [W, H]])));
+      for (let i = 0; i < 9; i++) t[i] /= t[8];
+      st.left = st.top = '0'; st.transformOrigin = '0 0';
+      st.transform = 'matrix3d(' + [t[0], t[3], 0, t[6], t[1], t[4], 0, t[7], 0, 0, 1, 0, t[2], t[5], 0, t[8]].join(',') + ')';
+    }
+    handles.forEach((h, i) => { const p = (warp || defaultWarp())[i]; h.style.left = p[0] * innerWidth + 'px'; h.style.top = p[1] * innerHeight + 'px'; h.classList.toggle('sel', i === warpSel); });
+  }
+
+  function saveWarp() { try { warp ? localStorage.setItem(WKEY, JSON.stringify(warp)) : localStorage.removeItem(WKEY); } catch (e) {} }
+
+  function toggleWarpEdit() {
+    warpEdit = !warpEdit;
+    handles.forEach(h => h.remove()); handles = [];
+    const help = $('warpHelp'); if (help) help.remove();
+    document.documentElement.style.cursor = document.body.style.cursor = warpEdit ? 'default' : '';
+    if (warpEdit) {
+      if (!warp) warp = defaultWarp();
+      ['TOP LEFT', 'TOP RIGHT', 'BOTTOM LEFT', 'BOTTOM RIGHT'].forEach((name, i) => {
+        const h = document.createElement('div');
+        h.className = 'warpH'; h.title = name;
+        h.addEventListener('pointerdown', e => {
+          e.preventDefault(); warpSel = i; h.setPointerCapture(e.pointerId);
+          const move = ev => { warp[i] = [Math.min(1, Math.max(0, ev.clientX / innerWidth)), Math.min(1, Math.max(0, ev.clientY / innerHeight))]; fit(); };
+          const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); saveWarp(); };
+          h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); fit();
+        });
+        h.addEventListener('dblclick', e => e.stopPropagation());
+        document.body.appendChild(h); handles.push(h);
+      });
+      const help = document.createElement('div');
+      help.id = 'warpHelp';
+      help.innerHTML = 'SCREEN FIT: drag each yellow dot onto that corner of the real screen.<br>' +
+        'Fine tune: click a dot, then arrow keys (hold Shift for big steps). &nbsp; R = reset &nbsp; K = done';
+      document.body.appendChild(help);
+    }
+    saveWarp(); fit();
+  }
+
+  addEventListener('keydown', e => {
+    if (e.key === 'k' || e.key === 'K') { toggleWarpEdit(); return; }
+    if (!warpEdit) return;
+    if (e.key === 'r' || e.key === 'R') { warp = defaultWarp(); saveWarp(); fit(); return; }
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (d) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      warp[warpSel] = [warp[warpSel][0] + d[0] * step / innerWidth, warp[warpSel][1] + d[1] * step / innerHeight];
+      saveWarp(); fit();
+    }
+  });
   addEventListener('resize', fit); fit();
 
   // Press F (or double click) on this window for full screen.
