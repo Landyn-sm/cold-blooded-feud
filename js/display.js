@@ -7,17 +7,22 @@
   let prev = null, dyeKey = null, rulesKey = null, lastId = null, boardKey = null, xTimer = null, bTimer = null, lastScreen = null;
 
   /* Screen fit. Normally the 1920x1080 game is centred with black bars.
-     Corner pin (press K): drag the 4 corners onto the real screen's corners so an
-     off-centre projector still lands square. Saved in this browser. */
-  const WKEY = 'cbf_warp';
-  let warp = null, warpEdit = false, warpSel = 0, handles = [];
-  try { warp = JSON.parse(localStorage.getItem(WKEY)); } catch (e) {}
-  const W = 1920, H = 1080;
+     Press K to line it up with the real screen: yellow dots pin the 4 corners (so an
+     off-centre projector still lands square), blue dots bend the middle of each edge
+     (for a screen that droops or bows). Saved in this browser. */
+  const WKEY = 'cbf_warp', BKEY = 'cbf_bend', W = 1920, H = 1080, PAD = 140, SNAP = 14;
+  const MIDS = [[W / 2, 0], [W / 2, H], [0, H / 2], [W, H / 2]];   // edge centres: top, bottom, left, right
+  const HPART = [1, 0, 3, 2], VPART = [2, 3, 0, 1];                 // corner that shares a top/bottom or left/right edge
+  let warp = null, bend = null, warpEdit = false, warpSel = 0, handles = [], Hm = null, Hi = null;
+  try { warp = JSON.parse(localStorage.getItem(WKEY)); bend = JSON.parse(localStorage.getItem(BKEY)); } catch (e) {}
+  if (!Array.isArray(bend) || bend.length !== 4) bend = MIDS.map(() => [0, 0]);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
   function adj(m) { return [m[4]*m[8]-m[5]*m[7], m[2]*m[7]-m[1]*m[8], m[1]*m[5]-m[2]*m[4], m[5]*m[6]-m[3]*m[8], m[0]*m[8]-m[2]*m[6], m[2]*m[3]-m[0]*m[5], m[3]*m[7]-m[4]*m[6], m[1]*m[6]-m[0]*m[7], m[0]*m[4]-m[1]*m[3]]; }
   function mm(a, b) { const c = []; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let k = 0; k < 3; k++) s += a[3*i+k] * b[3*k+j]; c[3*i+j] = s; } return c; }
   function mv(m, v) { return [m[0]*v[0]+m[1]*v[1]+m[2]*v[2], m[3]*v[0]+m[4]*v[1]+m[5]*v[2], m[6]*v[0]+m[7]*v[1]+m[8]*v[2]]; }
   function basis(p) { const m = [p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], 1, 1, 1]; const v = mv(adj(m), [p[3][0], p[3][1], 1]); return mm(m, [v[0], 0, 0, 0, v[1], 0, 0, 0, v[2]]); }
+  const proj = (m, p) => { const v = mv(m, [p[0], p[1], 1]); return [v[0] / v[2], v[1] / v[2]]; };
 
   // Corners in order: top-left, top-right, bottom-left, bottom-right, as fractions of the window.
   function defaultWarp() {
@@ -25,9 +30,71 @@
     return [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
   }
 
+  // How far a game pixel is pushed by the edge bends: full at each edge centre, nothing at the corners.
+  const bump = u => 4 * u * (1 - u);
+  function bendAt(x, y) {
+    const u = clamp(x / W, 0, 1), v = clamp(y / H, 0, 1);
+    const a = [(1 - v) * bump(u), v * bump(u), (1 - u) * bump(v), u * bump(v)];
+    let dx = 0, dy = 0;
+    for (let k = 0; k < 4; k++) { dx += a[k] * bend[k][0]; dy += a[k] * bend[k][1]; }
+    return [dx, dy];
+  }
+  const isBent = () => bend.some(b => b[0] || b[1]);
+
+  // The bend is drawn with an SVG displacement map on the game: each screen pixel looks up
+  // which game pixel belongs there. Built at quarter size and stretched; it is smooth anyway.
+  let bendSvg = null, bendQueued = false;
+  function buildBend() {
+    bendQueued = false;
+    const st = $('stage').style;
+    if (!warp || !isBent()) { st.filter = ''; return; }
+    if (!bendSvg) {
+      bendSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      bendSvg.setAttribute('width', '0'); bendSvg.setAttribute('height', '0');
+      bendSvg.style.position = 'absolute';
+      bendSvg.innerHTML = '<filter id="bendF" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" color-interpolation-filters="sRGB"' +
+        ' x="' + -PAD + '" y="' + -PAD + '" width="' + (W + 2 * PAD) + '" height="' + (H + 2 * PAD) + '">' +
+        '<feImage id="bendImg" result="bm" preserveAspectRatio="none" x="' + -PAD + '" y="' + -PAD + '" width="' + (W + 2 * PAD) + '" height="' + (H + 2 * PAD) + '"/>' +
+        '<feDisplacementMap id="bendMap" in="SourceGraphic" in2="bm" xChannelSelector="R" yChannelSelector="G"/></filter>';
+      document.body.appendChild(bendSvg);
+    }
+    const cw = (W + 2 * PAD) / 4, ch = (H + 2 * PAD) / 4, sx = (W + 2 * PAD) / cw, sy = (H + 2 * PAD) / ch;
+    const pull = new Float32Array(cw * ch * 2);
+    let max = 1;
+    for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
+      const qx = -PAD + (i + 0.5) * sx, qy = -PAD + (j + 0.5) * sy;
+      const d1 = bendAt(qx, qy), d2 = bendAt(qx - d1[0], qy - d1[1]);   // undo the push: one refinement step
+      const k = (j * cw + i) * 2;
+      pull[k] = -d2[0]; pull[k + 1] = -d2[1];
+      max = Math.max(max, Math.abs(d2[0]), Math.abs(d2[1]));
+    }
+    const scale = Math.ceil(max * 2 + 2);
+    const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
+    const cx = cv.getContext('2d'), img = cx.createImageData(cw, ch);
+    for (let n = 0; n < cw * ch; n++) {
+      img.data[n * 4] = clamp(Math.round((0.5 + pull[n * 2] / scale) * 255), 0, 255);
+      img.data[n * 4 + 1] = clamp(Math.round((0.5 + pull[n * 2 + 1] / scale) * 255), 0, 255);
+      img.data[n * 4 + 2] = 0; img.data[n * 4 + 3] = 255;
+    }
+    cx.putImageData(img, 0, 0);
+    const url = cv.toDataURL('image/png'), fe = bendSvg.querySelector('#bendImg');
+    fe.setAttribute('href', url); fe.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', url);
+    bendSvg.querySelector('#bendMap').setAttribute('scale', scale);
+    st.filter = 'none'; void $('stage').offsetWidth; st.filter = 'url(#bendF)';
+  }
+  function queueBend() { if (!bendQueued) { bendQueued = true; requestAnimationFrame(buildBend); } }
+
+  // Where each dot sits on screen, in window pixels. 0-3 corners, 4-7 edge centres.
+  function handlePos(i) {
+    if (i < 4) { const p = (warp || defaultWarp())[i]; return [p[0] * innerWidth, p[1] * innerHeight]; }
+    const k = i - 4;
+    return Hm ? proj(Hm, [MIDS[k][0] + bend[k][0], MIDS[k][1] + bend[k][1]]) : [0, 0];
+  }
+
   function fit() {
     const st = $('stage').style;
     if (!warp) {
+      Hm = Hi = null;
       st.left = st.top = st.transformOrigin = '';
       const s = Math.min(innerWidth / W, innerHeight / H);
       st.transform = 'translate(-50%,-50%) scale(' + s + ')';
@@ -35,37 +102,76 @@
       const dst = warp.map(p => [p[0] * innerWidth, p[1] * innerHeight]);
       const t = mm(basis(dst), adj(basis([[0, 0], [W, 0], [0, H], [W, H]])));
       for (let i = 0; i < 9; i++) t[i] /= t[8];
+      Hm = t; Hi = adj(t);
       st.left = st.top = '0'; st.transformOrigin = '0 0';
       st.transform = 'matrix3d(' + [t[0], t[3], 0, t[6], t[1], t[4], 0, t[7], 0, 0, 1, 0, t[2], t[5], 0, t[8]].join(',') + ')';
     }
-    handles.forEach((h, i) => { const p = (warp || defaultWarp())[i]; h.style.left = p[0] * innerWidth + 'px'; h.style.top = p[1] * innerHeight + 'px'; h.classList.toggle('sel', i === warpSel); });
+    queueBend();
+    // Dots never leave the window, so one dragged to the very edge can still be grabbed.
+    handles.forEach((h, i) => { const p = handlePos(i); h.style.left = clamp(p[0], 12, innerWidth - 12) + 'px'; h.style.top = clamp(p[1], 12, innerHeight - 12) + 'px'; h.classList.toggle('sel', i === warpSel); });
   }
 
-  function saveWarp() { try { warp ? localStorage.setItem(WKEY, JSON.stringify(warp)) : localStorage.removeItem(WKEY); } catch (e) {} }
+  function saveWarp() {
+    try {
+      warp ? localStorage.setItem(WKEY, JSON.stringify(warp)) : localStorage.removeItem(WKEY);
+      localStorage.setItem(BKEY, JSON.stringify(bend));
+    } catch (e) {}
+  }
+
+  function guide(which, at) {
+    const g = $(which === 'h' ? 'warpGH' : 'warpGV'); if (!g) return;
+    g.style.display = at == null ? 'none' : 'block';
+    if (at != null) g.style[which === 'h' ? 'top' : 'left'] = at + 'px';
+  }
+
+  // Move dot i to window pixel (x, y). With snap on, a corner lines up level / plumb with the
+  // corner beside it, and an edge dot snaps back to a straight edge. Returns true if it snapped.
+  function setPoint(i, x, y, snap) {
+    let snapped = false;
+    if (i < 4) {
+      const a = warp[HPART[i]], b = warp[VPART[i]];
+      guide('h', null); guide('v', null);
+      if (snap && Math.abs(y - a[1] * innerHeight) < SNAP) { y = a[1] * innerHeight; guide('h', y); snapped = true; }
+      if (snap && Math.abs(x - b[0] * innerWidth) < SNAP) { x = b[0] * innerWidth; guide('v', x); snapped = true; }
+      warp[i] = [clamp(x / innerWidth, 0, 1), clamp(y / innerHeight, 0, 1)];
+    } else if (Hm) {
+      const k = i - 4, straight = proj(Hm, MIDS[k]);
+      if (snap && Math.hypot(x - straight[0], y - straight[1]) < SNAP) { bend[k] = [0, 0]; snapped = true; }
+      else {
+        const g = proj(Hi, [x, y]), lim = PAD - 20;
+        bend[k] = [clamp(g[0] - MIDS[k][0], -lim, lim), clamp(g[1] - MIDS[k][1], -lim, lim)];
+      }
+    }
+    fit();
+    return snapped;
+  }
 
   function toggleWarpEdit() {
     warpEdit = !warpEdit;
     handles.forEach(h => h.remove()); handles = [];
-    const help = $('warpHelp'); if (help) help.remove();
+    ['warpHelp', 'warpGH', 'warpGV'].forEach(id => { const n = $(id); if (n) n.remove(); });
     document.documentElement.style.cursor = document.body.style.cursor = warpEdit ? 'default' : '';
     if (warpEdit) {
       if (!warp) warp = defaultWarp();
-      ['TOP LEFT', 'TOP RIGHT', 'BOTTOM LEFT', 'BOTTOM RIGHT'].forEach((name, i) => {
+      fit();
+      ['TOP LEFT', 'TOP RIGHT', 'BOTTOM LEFT', 'BOTTOM RIGHT', 'TOP EDGE', 'BOTTOM EDGE', 'LEFT EDGE', 'RIGHT EDGE'].forEach((name, i) => {
         const h = document.createElement('div');
-        h.className = 'warpH'; h.title = name;
+        h.className = 'warpH' + (i > 3 ? ' mid' : ''); h.title = name;
         h.addEventListener('pointerdown', e => {
           e.preventDefault(); warpSel = i; h.setPointerCapture(e.pointerId);
-          const move = ev => { warp[i] = [Math.min(1, Math.max(0, ev.clientX / innerWidth)), Math.min(1, Math.max(0, ev.clientY / innerHeight))]; fit(); };
-          const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); saveWarp(); };
+          const move = ev => h.classList.toggle('snap', setPoint(i, ev.clientX, ev.clientY, !ev.altKey));
+          const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.classList.remove('snap'); guide('h', null); guide('v', null); saveWarp(); };
           h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); fit();
         });
         h.addEventListener('dblclick', e => e.stopPropagation());
         document.body.appendChild(h); handles.push(h);
       });
+      ['warpGH', 'warpGV'].forEach(id => { const g = document.createElement('div'); g.id = id; g.className = 'warpG'; document.body.appendChild(g); });
       const help = document.createElement('div');
       help.id = 'warpHelp';
-      help.innerHTML = 'SCREEN FIT: drag each yellow dot onto that corner of the real screen.<br>' +
-        'Fine tune: click a dot, then arrow keys (hold Shift for big steps). &nbsp; R = reset &nbsp; K = done';
+      help.innerHTML = 'SCREEN FIT &nbsp; Yellow dots = corners. Blue dots = middle of each edge: drag to fix a droop or bow.<br>' +
+        'Dots snap level with the dot beside them (green line). Hold Alt to stop snapping.<br>' +
+        'Fine tune: click a dot (or Tab to the next), then arrow keys, Shift for big steps. &nbsp; R = reset &nbsp; K = done';
       document.body.appendChild(help);
     }
     saveWarp(); fit();
@@ -74,13 +180,14 @@
   addEventListener('keydown', e => {
     if (e.key === 'k' || e.key === 'K') { toggleWarpEdit(); return; }
     if (!warpEdit) return;
-    if (e.key === 'r' || e.key === 'R') { warp = defaultWarp(); saveWarp(); fit(); return; }
+    if (e.key === 'r' || e.key === 'R') { warp = defaultWarp(); bend = MIDS.map(() => [0, 0]); saveWarp(); fit(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); warpSel = (warpSel + (e.shiftKey ? 7 : 1)) % 8; fit(); return; }
     const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
     if (d) {
       e.preventDefault();
-      const step = e.shiftKey ? 10 : 1;
-      warp[warpSel] = [warp[warpSel][0] + d[0] * step / innerWidth, warp[warpSel][1] + d[1] * step / innerHeight];
-      saveWarp(); fit();
+      const step = e.shiftKey ? 10 : 1, p = handlePos(warpSel);
+      setPoint(warpSel, p[0] + d[0] * step, p[1] + d[1] * step, false);
+      saveWarp();
     }
   });
   addEventListener('resize', fit); fit();
